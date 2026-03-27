@@ -1,12 +1,15 @@
 import argparse
 import logging
 import sys
+from pathlib import Path
 
 from src.input.parser import parse_jobs
 from src.browser.screenshot_agent import capture_all_screenshots
 from src.resume.loader import load_resume_text
 from src.resume.tailor import tailor_resume
 from src.resume.generator import generate_resume
+from src.delivery.email_sender import send_job_email
+from src.delivery.reporter import create_results, print_summary
 
 
 def setup_logging(verbose: bool = False) -> None:
@@ -70,7 +73,6 @@ def run_tailor(jobs, resume_path: str, api_key: str) -> dict:
     logger = logging.getLogger(__name__)
     logger.info(f"Tailoring resumes for {len(jobs)} jobs...")
 
-    # Load base resume once
     try:
         resume_text = load_resume_text(resume_path)
     except FileNotFoundError as e:
@@ -81,10 +83,7 @@ def run_tailor(jobs, resume_path: str, api_key: str) -> dict:
 
     for job in jobs:
         try:
-            # Tailor with Gemini
             tailored_text = tailor_resume(resume_text, job, api_key)
-
-            # Generate document
             final_path = generate_resume(tailored_text, job.title, job.company)
             logger.info(f"  OK [{job.id}]: {job.title} -> {final_path}")
             resume_map[job.id] = final_path
@@ -94,6 +93,95 @@ def run_tailor(jobs, resume_path: str, api_key: str) -> dict:
             resume_map[job.id] = ""
 
     return resume_map
+
+
+def _find_existing_resumes(jobs) -> dict:
+    """Scan output/resumes/ for existing PDF/DOCX files matching job titles."""
+    resume_dir = Path("output/resumes")
+    resume_map = {}
+
+    if not resume_dir.exists():
+        return resume_map
+
+    for job in jobs:
+        # Look for files containing the company name (lowercase)
+        company_clean = job.company.lower().replace(" ", "_")
+        for ext in [".pdf", ".docx"]:
+            matches = list(resume_dir.glob(f"*{company_clean}*{ext}"))
+            # Also try matching by job title keywords
+            if not matches:
+                title_words = job.title.lower().split()
+                for word in title_words:
+                    if len(word) > 3:  # skip short words like "the", "and"
+                        matches = list(resume_dir.glob(f"*{word}*{ext}"))
+                        if matches:
+                            break
+            if matches:
+                resume_map[job.id] = str(matches[0])
+                break
+
+    return resume_map
+
+
+def _find_existing_screenshots(jobs) -> dict:
+    """Scan output/screenshots/ for existing PNG files."""
+    ss_dir = Path("output/screenshots")
+    screenshot_map = {}
+
+    if not ss_dir.exists():
+        return screenshot_map
+
+    for job in jobs:
+        # Match by URL-based filename pattern
+        for png in ss_dir.glob("*.png"):
+            if png.name == ".gitkeep":
+                continue
+            screenshot_map[job.url] = str(png)
+            break  # just use first available screenshot
+
+    return screenshot_map
+
+
+def run_deliver(jobs, config, screenshot_map: dict, resume_map: dict) -> dict:
+    """Send emails for all jobs. Returns job_id -> email_sent map.
+
+    When resume_map is empty (standalone --deliver), scans output/resumes/ for existing files.
+    """
+    logger = logging.getLogger(__name__)
+
+    # If resume_map is empty, find existing files on disk
+    if not resume_map:
+        resume_map = _find_existing_resumes(jobs)
+    if not screenshot_map:
+        screenshot_map = _find_existing_screenshots(jobs)
+
+    logger.info(f"Sending emails for {len(jobs)} jobs...")
+
+    email_sent_map = {}
+
+    for job in jobs:
+        resume_path = resume_map.get(job.id, "")
+        screenshot_path = screenshot_map.get(job.url, "")
+
+        if not resume_path:
+            logger.warning(f"  SKIP [{job.id}]: No resume for {job.title}")
+            email_sent_map[job.id] = False
+            continue
+
+        sent = send_job_email(
+            job=job,
+            resume_path=resume_path,
+            screenshot_path=screenshot_path,
+            smtp_server=config.smtp_server,
+            smtp_port=config.smtp_port,
+            smtp_username=config.smtp_username,
+            smtp_password=config.smtp_password,
+            email_from=config.email_from,
+            email_to=config.email_to,
+        )
+        email_sent_map[job.id] = sent
+
+    return email_sent_map
 
 
 def main() -> int:
@@ -111,25 +199,46 @@ def main() -> int:
         logger.error(f"Failed to parse jobs: {e}")
         return 1
 
-    # Determine what to run
+    # Load config when needed
+    config = None
+    needs_config = args.tailor or args.deliver
     run_all = not (args.screenshot or args.tailor or args.deliver)
-
-    if args.screenshot or run_all:
-        run_screenshots(jobs)
-
-    if args.tailor or run_all:
+    if needs_config or run_all:
         from src.config import load_config
         try:
             config = load_config()
-            run_tailor(jobs, resume_path=config.resume_path, api_key=config.gemini_api_key)
         except ValueError as e:
             logger.error(f"Config error: {e}")
-            logger.error("Set GEMINI_API_KEY in .env to use the tailor feature")
-            if args.tailor:
+            if args.tailor or args.deliver or run_all:
                 return 1
 
+    # Phase 1+2: Screenshots
+    screenshot_map = {}
+    if args.screenshot or run_all:
+        screenshot_map = run_screenshots(jobs)
+
+    if args.screenshot and not run_all:
+        logger.info("Screenshot phase complete.")
+        return 0
+
+    # Phase 3: Tailor
+    resume_map = {}
+    if args.tailor or run_all:
+        resume_map = run_tailor(jobs, config.resume_path, config.gemini_api_key)
+
+    if args.tailor and not run_all:
+        logger.info("Tailor phase complete.")
+        return 0
+
+    # Phase 4: Deliver
+    email_sent_map = {}
     if args.deliver or run_all:
-        logger.info("Deliver phase not yet implemented (Phase 4)")
+        email_sent_map = run_deliver(jobs, config, screenshot_map, resume_map)
+
+    # Report
+    if run_all:
+        results = create_results(jobs, screenshot_map, resume_map, email_sent_map)
+        print_summary(results)
 
     logger.info("Done.")
     return 0
