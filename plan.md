@@ -2,7 +2,7 @@
 
 ## Overview
 
-An agentic AI workflow that processes 5 Nexus Systems job postings. For each job, the agent:
+An agentic AI workflow that processes job postings. For each job, the agent:
 
 1. Opens the job URL in Playwright browser → captures full-page screenshot (handles failures gracefully)
 2. Loads candidate resume (.docx) → sends to Gemini AI with job description → gets tailored resume
@@ -25,13 +25,15 @@ resume-agent/
 │   ├── __init__.py
 │   ├── main.py                     # CLI entry point (argparse)
 │   ├── config.py                   # .env loading + validation
+│   ├── resume_builder.py           # Sample resume generator
 │   ├── input/
 │   │   ├── __init__.py
 │   │   ├── models.py               # JobPosting, PipelineResult dataclasses
 │   │   └── parser.py               # Excel + JSON parser, join on id
 │   ├── browser/
 │   │   ├── __init__.py
-│   │   └── screenshot_agent.py     # Playwright: visit URL, screenshot
+│   │   ├── screenshot_agent.py     # Playwright: visit URL, screenshot
+│   │   └── scraper.py              # Scrape job details from single URL
 │   ├── resume/
 │   │   ├── __init__.py
 │   │   ├── loader.py               # Read .docx → text
@@ -41,6 +43,8 @@ resume-agent/
 │       ├── __init__.py
 │       ├── email_sender.py         # SMTP with attachments
 │       └── reporter.py             # Error summary + results formatting
+├── ui/
+│   └── app.py                      # Streamlit web UI
 ├── resume/
 │   └── candidate_resume.docx       # Generated sample (Alex Morgan)
 ├── output/
@@ -48,7 +52,7 @@ resume-agent/
 │   └── resumes/                    # Tailored resume PDFs
 └── tests/
     ├── __init__.py
-    └── test_parser.py
+    └── test_parser.py              # 9 unit tests
 ```
 
 ## Pipeline Flow
@@ -58,17 +62,18 @@ For each of the 5 jobs:
 
   1. parser.py          → Load job data from Excel + JSON
   2. screenshot_agent.py → Playwright opens URL, captures screenshot
-                           (if URL fails: log error, continue)
-  3. loader.py          → Load candidate_resume.docx as text
-  4. tailor.py          → Gemini AI: job description + resume → tailored resume
-  5. generator.py       → Write tailored text → .docx → PDF via LibreOffice
-  6. email_sender.py    → Send email with screenshot + resume PDF attached
-  7. reporter.py        → Log results, generate error summary
+                           (if URL fails: log warning, continue)
+  3. scraper.py         → (Single URL mode) Extract job details from page
+  4. loader.py          → Load candidate_resume.docx as text
+  5. tailor.py          → Gemini AI: job description + resume → tailored resume
+  6. generator.py       → Write tailored text → .docx → PDF via LibreOffice
+  7. email_sender.py    → Send email with screenshot + resume PDF attached
+  8. reporter.py        → Log results, generate error summary
 ```
 
 ## Implementation Phases
 
-### Phase 1 — Foundation (Config, Models, Parser)
+### Phase 1 — Foundation (Config, Models, Parser) ✅
 - `config.py` — Load .env, validate GEMINI_API_KEY, SMTP vars
 - `input/models.py` — JobPosting, PipelineResult dataclasses
 - `input/parser.py` — Read option2_job_links.xlsx + option2_jobs.json, join on id
@@ -77,30 +82,38 @@ For each of the 5 jobs:
 - `resume/candidate_resume.docx` — Sample resume for Alex Morgan
 - `setup.sh`, `README.md`
 
-### Phase 2 — Browser Automation
-- `browser/screenshot_agent.py` — Async Playwright: visit URL, full-page screenshot
-- Handle DNS failures, timeouts, auth redirects gracefully
+### Phase 2 — Browser Automation ✅
+- `browser/screenshot_agent.py` — Playwright: visit URL, full-page screenshot
+- Handle DNS failures, SSL errors, timeouts, auth redirects gracefully
 - Save screenshots to output/screenshots/
+- `browser/scraper.py` — Extract job details from a single URL
 
-### Phase 3 — Resume Processing
+### Phase 3 — Resume Processing ✅
 - `resume/loader.py` — Read .docx with python-docx, extract text
-- `resume/tailor.py` — Gemini API: send job desc + resume, get tailored content
+- `resume/tailor.py` — Gemini API: send job desc + resume, get tailored content (3 retries)
 - `resume/generator.py` — Write tailored text to .docx, convert to PDF via LibreOffice
 
-### Phase 4 — Delivery
+### Phase 4 — Delivery ✅
 - `delivery/email_sender.py` — SMTP: send email with attachments (screenshot + PDF)
-- `delivery/reporter.py` — Format results summary, error report
+- `delivery/reporter.py` — Format results summary, error report (OK/FAIL/WARN)
 
-### Phase 5 — Orchestration
+### Phase 5 — Orchestration ✅
 - Wire all phases together in main.py
 - Full pipeline: parse → screenshot → tailor → generate → deliver
 - Per-job independence (one failure doesn't block others)
 - setup.sh, README.md finalization
 
-### Phase 6 — Testing + Polish
-- Unit tests for parser
-- Integration test for pipeline
-- README with demo instructions
+### Phase 6 — UI (Streamlit) ✅
+- `ui/app.py` — Web UI with file uploads, config sidebar, progress bar
+- Upload resume (.docx) or use sample
+- Input: single job URL (scraped via Playwright) or Excel + JSON
+- Real-time progress bar during processing
+- Results display with download buttons for PDFs
+
+### Phase 7 — Testing + Polish ✅
+- `tests/test_parser.py` — 9 unit tests (all passing)
+- README with full setup, usage, structure documentation
+- plan.md updated with final state
 
 ## Dependencies
 
@@ -110,6 +123,7 @@ google-generativeai>=0.4.0
 python-docx>=1.1.0
 openpyxl>=3.1.0
 python-dotenv>=1.0.0
+streamlit>=1.30.0
 ```
 
 ## Environment Variables
@@ -134,6 +148,7 @@ EMAIL_TO=
 - Gemini API fails → retry 3x with exponential backoff, skip on permanent failure
 - PDF conversion fails → fall back to .docx attachment
 - Email fails → retry once, log error, continue to next job
+- Pipeline summary: core pipeline (resume + email) determines OK/FAIL, screenshots are warnings
 
 ## Sample Resume (Alex Morgan)
 
@@ -155,12 +170,20 @@ python -m src.main --verbose        # Debug logging
 python -m src.main --help           # Show usage
 ```
 
+## Web UI
+
+```bash
+streamlit run ui/app.py             # Launch at http://localhost:8501
+```
+
 ## What Makes This Stand Out
 
 1. **Modular architecture** — Each stage independent, testable, runnable separately
-2. **Async browser automation** — Playwright with asyncio for concurrent page loading
+2. **Browser automation** — Playwright for screenshots + web scraping
 3. **Robust error handling** — Per-job isolation, retries, detailed error reports
 4. **Real AI tailoring** — Gemini prompt engineering that produces meaningfully different resumes
 5. **Professional output** — Clean PDFs, well-formatted emails with inline job info
 6. **Clean codebase** — Type hints, dataclasses, logging, config separation
 7. **One-command setup** — ./setup.sh does everything
+8. **Web UI** — Streamlit with file uploads, progress bar, download buttons
+9. **Unit tests** — 9 passing tests for parser and models
